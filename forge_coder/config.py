@@ -23,6 +23,11 @@ CONTEXT_WINDOW = 128_000
 # 框架默认单次工具调用限时 30 秒（Config.tool_async_timeout），超时会中止整轮对话；
 # 子 Agent 一次调用包含多轮 LLM 请求、RunCommand 最长 600 秒，因此统一放宽。
 TOOL_TIMEOUT_S = 900
+# 模型单次调用总超时与流式空闲超时：避免长代码输出被 120s 误杀，同时无响应时在 45s 内更快感知
+LLM_TOTAL_TIMEOUT_S = 300
+LLM_STREAM_IDLE_TIMEOUT_S = 45
+# 标题、下一步建议等辅助调用使用独立短超时，避免影响 CLI 退出或后台线程久挂
+UTILITY_TIMEOUT_S = 20
 
 
 @dataclass(frozen=True)
@@ -116,16 +121,18 @@ def agent_config(settings: Settings, main: bool = False, trace_dir: Path | None 
         extra.update(trace_enabled=True, trace_dir=str(trace_dir))
     return Config(
         tool_async_timeout=TOOL_TIMEOUT_S,
+        llm_async_timeout=LLM_TOTAL_TIMEOUT_S,
+        llm_stream_idle_timeout=LLM_STREAM_IDLE_TIMEOUT_S,
         context_window=CONTEXT_WINDOW,
         tool_output_dir=str(settings.data_dir / "tool-output"),  # 截断的完整输出不写到启动目录
         **extra,
     )
 
 
-def create_llm(settings: Settings, model: str | None = None):
+def create_llm(settings: Settings, model: str | None = None, timeout: float | None = None):
     """地址与密钥所有角色共用，只有模型名按角色区分。"""
     from forge_agents import ForgeAgentsLLM
 
     return ForgeAgentsLLM(
-        model=model or settings.model, api_key=settings.api_key, base_url=settings.base_url
+        model=model or settings.model, api_key=settings.api_key, base_url=settings.base_url, timeout=timeout
     )

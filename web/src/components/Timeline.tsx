@@ -158,6 +158,13 @@ function ItemView({ item }: { item: Item }) {
       );
     case "planStep":
       return <div style={{ color: "var(--accent-text)", fontWeight: 600, fontSize: 12.5, margin: "8px 0 2px" }}>▶ 步骤 {item.step}/{item.total}：{item.description}</div>;
+    case "retry":
+      return (
+        <div className="toolrow" style={{ color: "var(--warn)", cursor: "default" }}>
+          <span className="icon"><RotateCcw size={13} /></span>
+          <span className="arg" style={{ fontFamily: "inherit" }}>{item.text}</span>
+        </div>
+      );
     case "error":
       return <div className="error-line">错误：{item.text}</div>;
   }
@@ -202,13 +209,16 @@ function Footer({ round }: { round: Round }) {
 function stepSummary(items: Item[]): string {
   const counts = new Map<string, number>();
   let thoughts = 0;
+  let retries = 0;
   for (const item of items) {
     if (item.kind === "tool") counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
     else if (item.kind === "sub") counts.set(`${item.role} 子 Agent`, (counts.get(`${item.role} 子 Agent`) ?? 0) + 1);
     else if (item.kind === "thought") thoughts++;
+    else if (item.kind === "retry") retries++;
   }
   const parts = [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name));
   if (thoughts) parts.unshift(`思考 ×${thoughts}`);
+  if (retries) parts.push(`重试 ×${retries}`);
   return parts.join(" · ");
 }
 

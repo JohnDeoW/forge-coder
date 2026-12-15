@@ -20,7 +20,7 @@ from ...agents.modes import DEFAULT_MODE
 from ...context import strip_attachments
 from ...config import CONTEXT_WINDOW, MODEL_ROLES, load_options, load_settings, save_options
 from ...memory import ProjectMemory
-from ...metrics.runlog import event_payload
+from ...metrics.runlog import classify_error, event_payload
 from ...permissions import WEB_APPROVAL
 from ...session import CoderSession, list_archived, list_sessions, load_archived, search_sessions
 from .history import history_events, session_events
@@ -237,7 +237,7 @@ def create_app(repo: str, mode: str = DEFAULT_MODE) -> FastAPI:
                     async for event in source():
                         yield _sse(event_payload(event))
                 except Exception as exc:  # 对话轮的失败已由会话归类到 outcome；这里处理审查等其他失败
-                    outcome = {"status": "failed", "kind": "program", "reason": "程序异常", "detail": f"{type(exc).__name__}: {exc}"}
+                    outcome = classify_error(exc)
                     yield _sse({"type": "error", "agent": "forge-coder", "data": {"error": outcome["detail"]}})
                 if with_commit:
                     footer = session.footer()

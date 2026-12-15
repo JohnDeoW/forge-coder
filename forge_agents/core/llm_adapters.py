@@ -10,7 +10,14 @@ from abc import ABC, abstractmethod
 from typing import Optional, Iterator, List, Dict, Any, Union, AsyncIterator
 
 from .llm_response import LLMResponse, StreamStats, LLMToolResponse, ToolCall
-from .exceptions import ForgeAgentsException
+from .exceptions import ForgeAgentsException, LLMResponseError, LLMTransientError, wrap_llm_error
+
+
+def _raise_wrapped_llm_error(exc: Exception, prefix: str) -> None:
+    wrapped = wrap_llm_error(exc, prefix)
+    if wrapped is exc:
+        raise exc
+    raise wrapped from exc
 
 
 def _openai_usage(value) -> Dict[str, Any]:
@@ -38,6 +45,7 @@ class BaseLLMAdapter(ABC):
         self.model = model
         self._client = None
         self._async_client = None
+        self._async_client_loop = None
         self._client_lock = threading.Lock()
 
     def _get_client(self):
@@ -45,6 +53,23 @@ class BaseLLMAdapter(ABC):
             if self._client is None:
                 self._client = self.create_client()
             return self._client
+
+    async def _get_async_client(self):
+        loop = asyncio.get_running_loop()
+        if self._async_client is not None and self._async_client_loop is not loop:
+            old_client = self._async_client
+            self._async_client = None
+            self._async_client_loop = None
+            close = getattr(old_client, "close", None)
+            if close:
+                try:
+                    await close()
+                except Exception:
+                    pass
+        if self._async_client is None:
+            self._async_client = self.create_async_client()
+            self._async_client_loop = loop
+        return self._async_client
 
     @abstractmethod
     def create_client(self) -> Any:
@@ -130,8 +155,15 @@ class BaseLLMAdapter(ABC):
 
     async def aclose(self):
         if self._async_client is not None:
-            await self._async_client.close()
+            client = self._async_client
+            old_loop = self._async_client_loop
             self._async_client = None
+            self._async_client_loop = None
+            try:
+                await client.close()
+            except RuntimeError:
+                if old_loop is None or not old_loop.is_closed():
+                    raise
         if self._client is not None:
             await asyncio.to_thread(self._client.close)
             self._client = None
@@ -169,23 +201,25 @@ class OpenAIAdapter(BaseLLMAdapter):
     """
 
     def create_client(self) -> Any:
-        """创建OpenAI客户端"""
+        """创建OpenAI客户端（关闭 SDK 内部隐式重试，避免与上层重试叠加或放大短超时上限）。"""
         from openai import OpenAI
 
         return OpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
-            timeout=self.timeout
+            timeout=self.timeout,
+            max_retries=0,
         )
 
     def create_async_client(self) -> Any:
-        """创建OpenAI异步客户端"""
+        """创建OpenAI异步客户端（关闭 SDK 内部隐式重试，由运行时统一控制可取消退避重试）。"""
         from openai import AsyncOpenAI
 
         return AsyncOpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
-            timeout=self.timeout
+            timeout=self.timeout,
+            max_retries=0,
         )
     
     def invoke(self, messages: List[Dict], **kwargs) -> LLMResponse:
@@ -202,30 +236,34 @@ class OpenAIAdapter(BaseLLMAdapter):
             )
             
             latency_ms = int((time.time() - start_time) * 1000)
-            
+
             # 提取内容和推理过程
-            choice = response.choices[0]
-            content = choice.message.content or ""
-            reasoning_content = None
-            
-            reasoning_content = getattr(choice.message, "reasoning_content", None)
+            choices = getattr(response, "choices", None)
+            if not choices:
+                raise LLMResponseError("OpenAI API返回空 choices")
+            choice = choices[0]
+            message = getattr(choice, "message", None)
+            if message is None:
+                raise LLMResponseError("OpenAI API返回缺少 message")
+            content = message.content or ""
+            reasoning_content = getattr(message, "reasoning_content", None)
 
             # 提取usage信息
             usage = {}
             if hasattr(response, 'usage') and response.usage:
                 usage = _openai_usage(response.usage)
-            
+
             return LLMResponse(
-                finish_reason=getattr(response.choices[0], "finish_reason", None),
+                finish_reason=getattr(choice, "finish_reason", None),
                 content=content,
                 model=self.model,
                 usage=usage,
                 latency_ms=latency_ms,
                 reasoning_content=reasoning_content
             )
-            
+
         except Exception as e:
-            raise ForgeAgentsException(f"OpenAI API调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "OpenAI API调用失败")
     
     def stream_invoke(self, messages: List[Dict], **kwargs) -> Iterator[str]:
         """流式调用"""
@@ -270,6 +308,9 @@ class OpenAIAdapter(BaseLLMAdapter):
                 if hasattr(chunk, 'usage') and chunk.usage:
                     usage = _openai_usage(chunk.usage)
 
+            if finish_reason is None:
+                raise LLMTransientError("OpenAI API流式响应未收到结束标记（连接可能提前断开）")
+
             latency_ms = int((time.time() - start_time) * 1000)
 
             # 返回统计信息（存储到适配器，供外部获取）
@@ -282,7 +323,7 @@ class OpenAIAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"OpenAI API流式调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "OpenAI API流式调用失败")
         finally:
             close = getattr(response, "close", None)
             if close:
@@ -291,14 +332,13 @@ class OpenAIAdapter(BaseLLMAdapter):
 
     async def astream_invoke(self, messages: List[Dict], **kwargs) -> AsyncIterator[str]:
         """真正的异步流式调用（使用 OpenAI 原生异步客户端）"""
-        if not self._async_client:
-            self._async_client = self.create_async_client()
+        client = await self._get_async_client()
 
         start_time = time.time()
 
         response = None
         try:
-            response = await self._async_client.chat.completions.create(
+            response = await client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 stream=True,
@@ -333,6 +373,9 @@ class OpenAIAdapter(BaseLLMAdapter):
                 if hasattr(chunk, 'usage') and chunk.usage:
                     usage = _openai_usage(chunk.usage)
 
+            if finish_reason is None:
+                raise LLMTransientError("OpenAI API异步流式响应未收到结束标记（连接可能提前断开）")
+
             latency_ms = int((time.time() - start_time) * 1000)
 
             # 返回统计信息（存储到适配器，供外部获取）
@@ -345,7 +388,7 @@ class OpenAIAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"OpenAI API异步流式调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "OpenAI API异步流式调用失败")
         finally:
             close = getattr(response, "close", None)
             if close:
@@ -368,7 +411,13 @@ class OpenAIAdapter(BaseLLMAdapter):
             )
 
             latency_ms = int((time.time() - start_time) * 1000)
-            message = response.choices[0].message
+            choices = getattr(response, "choices", None)
+            if not choices:
+                raise LLMResponseError("OpenAI API返回空 choices")
+            choice = choices[0]
+            message = getattr(choice, "message", None)
+            if message is None:
+                raise LLMResponseError("OpenAI API返回缺少 message")
 
             tool_calls = []
             if message.tool_calls:
@@ -384,7 +433,7 @@ class OpenAIAdapter(BaseLLMAdapter):
                 usage = _openai_usage(response.usage)
 
             return LLMToolResponse(
-                finish_reason=getattr(response.choices[0], "finish_reason", None),
+                finish_reason=getattr(choice, "finish_reason", None),
                 content=message.content,
                 reasoning_content=getattr(message, "reasoning_content", None),
                 tool_calls=tool_calls,
@@ -394,7 +443,7 @@ class OpenAIAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"OpenAI Function Calling调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "OpenAI Function Calling调用失败")
 
 
     async def astream_invoke_with_tools(self, messages, tools, **kwargs):
@@ -404,7 +453,7 @@ class OpenAIAdapter(BaseLLMAdapter):
             kwargs["tools"] = tools
         else:
             kwargs.pop("tool_choice", None)
-        client = self.create_async_client()
+        client = await self._get_async_client()
         stream = None
         content, calls, usage, reason = [], {}, {}, None
         reasoning = []
@@ -419,12 +468,18 @@ class OpenAIAdapter(BaseLLMAdapter):
                     continue
                 choice = chunk.choices[0]
                 reason = getattr(choice, "finish_reason", None) or reason
-                delta = choice.delta
+                delta = getattr(choice, "delta", None)
+                if delta is None:
+                    continue
+                yielded_content = False
+                has_activity = False
                 if getattr(delta, "reasoning_content", None):
                     reasoning.append(delta.reasoning_content)
+                    has_activity = True
                 if getattr(delta, "content", None):
                     content.append(delta.content)
                     yield delta.content
+                    yielded_content = True
                 for part in getattr(delta, "tool_calls", None) or []:
                     item = calls.setdefault(part.index, {"id": "", "name": "", "arguments": ""})
                     if part.id:
@@ -432,12 +487,18 @@ class OpenAIAdapter(BaseLLMAdapter):
                     if part.function:
                         item["name"] += part.function.name or ""
                         item["arguments"] += part.function.arguments or ""
+                    has_activity = True
+                if has_activity and not yielded_content:
+                    # 推理过程或工具参数仍在持续输出时发出空心跳，避免被流式空闲超时误判为卡死
+                    yield ""
+            if reason is None:
+                raise LLMTransientError("OpenAI API流式工具调用未收到结束标记（连接可能提前断开）")
+        except Exception as e:
+            _raise_wrapped_llm_error(e, "OpenAI API流式工具调用失败")
         finally:
-            try:
-                if stream is not None:
-                    await stream.close()
-            finally:
-                await client.close()
+            close = getattr(stream, "close", None)
+            if close:
+                await close()
         yield LLMToolResponse(
             content="".join(content), tool_calls=[ToolCall(**calls[i]) for i in sorted(calls)],
             model=self.model, usage=usage, finish_reason=reason, reasoning_content="".join(reasoning) or None,
@@ -595,7 +656,7 @@ class AnthropicAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"Anthropic API调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "Anthropic API调用失败")
 
     def stream_invoke(self, messages: List[Dict], **kwargs) -> Iterator[str]:
         """流式调用"""
@@ -638,7 +699,7 @@ class AnthropicAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"Anthropic API流式调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "Anthropic API流式调用失败")
 
     def invoke_with_tools(self, messages: List[Dict], tools: List[Dict], **kwargs) -> LLMToolResponse:
         """工具调用（Anthropic格式）"""
@@ -693,7 +754,7 @@ class AnthropicAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"Anthropic工具调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "Anthropic工具调用失败")
 
 
 class GeminiAdapter(BaseLLMAdapter):
@@ -847,7 +908,7 @@ class GeminiAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"Gemini API调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "Gemini API调用失败")
 
     def stream_invoke(self, messages: List[Dict], **kwargs) -> Iterator[str]:
         """流式调用"""
@@ -898,7 +959,7 @@ class GeminiAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"Gemini API流式调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "Gemini API流式调用失败")
         finally:
             close = getattr(response, "close", None)
             if close:
@@ -979,7 +1040,7 @@ class GeminiAdapter(BaseLLMAdapter):
             )
 
         except Exception as e:
-            raise ForgeAgentsException(f"Gemini工具调用失败: {str(e)}")
+            _raise_wrapped_llm_error(e, "Gemini工具调用失败")
 
 
 def create_adapter(api_key, base_url, timeout, model, provider=None) -> BaseLLMAdapter:

@@ -41,7 +41,7 @@ function openSub(round: Round, role: string): SubItem | undefined {
   return undefined;
 }
 
-/** 处理一个子 Agent / Reviewer 的工具事件，写入 items */
+/** 处理一个子 Agent / Reviewer 的工具与重试事件，写入 items */
 function toolEvent(items: Item[], e: AgentEvent) {
   const d = e.data;
   if (e.type === "tool_call_start") {
@@ -50,7 +50,15 @@ function toolEvent(items: Item[], e: AgentEvent) {
   } else if (e.type === "tool_call_finish") {
     const item = findTool(items, d.tool_call_id);
     if (item && item.kind === "tool") Object.assign(item, { result: d.result, endTs: e.ts ?? Date.now() / 1000 });
+  } else if (e.type === "model_retry") {
+    items.push({ kind: "retry", text: retryText(d) });
   }
+}
+
+function retryText(d: Record<string, any>): string {
+  const reason = d.reason || "连接中断或服务瞬时异常";
+  const delay = d.delay ?? 0;
+  return `模型调用异常（${reason}），${delay}s 后第 ${d.attempt ?? 1}/${d.max_retries ?? 1} 次重试`;
 }
 
 /** 返回值：本事件更新了待办清单时给出最新清单 */
@@ -171,6 +179,10 @@ export function applyEvent(tl: Entry[], e: AgentEvent): { todos?: Todo[] } {
       break;
     case "step_start":
       if (d.phase === "execution") round.items.push({ kind: "planStep", step: d.step, total: d.total_steps, description: d.description });
+      break;
+    case "model_retry":
+      if (d.discarded_partial) round.answer = "";
+      round.items.push({ kind: "retry", text: retryText(d) });
       break;
     case "agent_finish":
       round.answer = d.result || round.answer;

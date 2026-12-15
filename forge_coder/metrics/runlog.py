@@ -6,7 +6,20 @@
 - 本轮结束时给出结果分类（完成 / 已停止 / 失败原因），面板据此显示失败原因与重试入口。
 """
 
+from forge_agents.context.types import ContextBudgetExceeded
 from forge_agents.core.budget import BudgetExceeded
+from forge_agents.core.exceptions import (
+    LLMAuthError,
+    LLMContextLengthError,
+    LLMException,
+    LLMResponseError,
+    LLMServiceError,
+    LLMTimeoutError,
+    LLMTransientError,
+    exception_chain,
+    is_context_length_message,
+)
+from forge_agents.core.runtime import EmptyModelResponse
 
 from ..ui.format import tool_result_text
 
@@ -54,6 +67,9 @@ class RunLog:
         elif kind == "agent_finish":  # 只保留时间线需要的字段
             payload["data"] = {k: data.get(k) for k in ("result", "status", "total_steps", "total_tokens")}
         else:  # 框架内部字段与 tool_name / tool_call_id 重复
+            if kind == "model_retry" and data.get("discarded_partial"):
+                if last["type"] == "llm_chunk" and last["agent"] == payload["agent"]:
+                    self.events.pop()
             payload["data"] = {k: v for k, v in data.items() if k not in ("kind", "name", "id")}
         self.events.append(_clip(payload))
 
@@ -68,15 +84,54 @@ class RunLog:
         return self.events
 
 
+_MODEL_NAME_HINTS = (
+    "API",
+    "Connection",
+    "RateLimit",
+    "Status",
+    "Authentication",
+    "PermissionDenied",
+    "RemoteProtocol",
+    "ReadError",
+    "WriteError",
+    "ConnectError",
+    "NetworkError",
+    "ProtocolError",
+    "StreamError",
+    "HTTPStatus",
+)
+
+
 def classify_error(exc: BaseException) -> dict:
-    """本轮失败的原因分类：预算超限 / 模型超时 / 模型调用失败 / 程序异常。"""
+    """本轮失败的原因分类：预算超限 / 上下文超限 / 模型超时 / 空响应或输出异常 / 网络或服务错误 / 程序异常。"""
+    chain = exception_chain(exc)
     name = type(exc).__name__
     text = str(exc)
-    if isinstance(exc, BudgetExceeded):
+
+    if any(isinstance(item, BudgetExceeded) for item in chain):
         kind, label = "budget", "预算超限：本轮 token 达到 FORGE_ROUND_TOKEN_LIMIT 上限"
-    elif "Timeout" in name or "timed out" in text.lower() or "超时" in text:
+    elif any(isinstance(item, (ContextBudgetExceeded, LLMContextLengthError)) for item in chain) or (
+        any(isinstance(item, LLMException) for item in chain)
+        and any(is_context_length_message(item) for item in chain)
+    ):
+        kind, label = "context_limit", "上下文超限：对话或工具结果超出模型上下文窗口，可尝试 /compact 压缩历史"
+    elif any(
+        isinstance(item, (LLMTimeoutError, TimeoutError))
+        or "Timeout" in type(item).__name__
+        or "timed out" in str(item).lower()
+        or "超时" in str(item)
+        for item in chain
+    ):
         kind, label = "timeout", "模型超时：模型服务长时间没有响应"
-    elif any(word in name for word in ("API", "Connection", "RateLimit", "Status", "Authentication")):
+    elif any(isinstance(item, (EmptyModelResponse, LLMResponseError)) for item in chain):
+        kind, label = "empty_response", "模型输出异常：模型返回空响应或无效结构"
+    elif any(isinstance(item, LLMAuthError) for item in chain):
+        kind, label = "model", "模型鉴权失败：请检查 API 密钥或接口权限配置"
+    elif any(
+        isinstance(item, (LLMTransientError, LLMServiceError, LLMException, ConnectionError))
+        or any(word in type(item).__name__ for word in _MODEL_NAME_HINTS)
+        for item in chain
+    ):
         kind, label = "model", "模型调用失败：模型服务返回错误或连接中断"
     else:
         kind, label = "program", "程序异常：工具或程序执行出错"

@@ -40,7 +40,7 @@ export interface AppState {
   rewindable: number[]; // 可以回溯的轮次（从 1 开始）
 }
 
-/** 一轮的结果：completed / stopped / failed（kind：budget / timeout / model / program / max_steps） */
+/** 一轮的结果：completed / stopped / failed（kind：budget / context_limit / timeout / empty_response / model / program / max_steps） */
 export interface Outcome {
   status: "completed" | "stopped" | "failed";
   kind?: string;
@@ -232,6 +232,7 @@ export type Item =
   | { kind: "todo"; todos: Todo[] }
   | { kind: "plan"; steps: string[] }
   | { kind: "planStep"; step: number; total: number; description: string }
+  | { kind: "retry"; text: string }
   | { kind: "error"; text: string };
 
 export interface Round {

@@ -77,12 +77,16 @@ def budget_call(default=None):
     receipt = {}
     if budget is not None:
         budget.reserve()
+    succeeded = False
     try:
         yield receipt, budget
+        succeeded = True
         if budget is not None:
             budget.check_time()
     finally:
-        if budget is not None:
+        # 仅在调用正常返回（或已取得 usage）时记录用量；调用异常未拿到响应不计入 unknown_usage，
+        # 避免单次瞬时故障锁死整轮的 token 预算（调用次数已在 reserve 中计入）。
+        if budget is not None and (succeeded or 'usage' in receipt):
             budget.record(receipt.get('usage'))
 
 

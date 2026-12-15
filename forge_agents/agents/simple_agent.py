@@ -322,6 +322,12 @@ class SimpleAgent(Agent):
                         yield StreamEvent.create(
                             StreamEventType.TOOL_CALL_FINISH, self.name, **event
                         )
+                    elif kind == "model_retry":
+                        yield StreamEvent.create(
+                            StreamEventType.MODEL_RETRY,
+                            self.name,
+                            **{k: v for k, v in event.items() if k != "kind"},
+                        )
             self._session_metadata.update(
                 total_steps=self.last_run.model_calls,
                 total_tokens=self.last_run.usage.get("total_tokens", 0),

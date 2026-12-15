@@ -78,6 +78,9 @@ class Config(BaseModel):
     max_concurrent_tools: int = Field(default=3, gt=0)
     hook_timeout_seconds: float = Field(default=5.0, gt=0)
     llm_async_timeout: float = Field(default=120, gt=0)
+    llm_stream_idle_timeout: float = Field(default=45.0, gt=0)
+    llm_max_retries: int = Field(default=2, ge=0)
+    llm_retry_base_delay: float = Field(default=1.0, ge=0)
     tool_async_timeout: float = Field(default=30, gt=0)
 
     # 流式输出配置

@@ -4,7 +4,16 @@ from .agent import Agent
 from .llm import ForgeAgentsLLM
 from .message import Message
 from .config import Config
-from .exceptions import ForgeAgentsException
+from .exceptions import (
+    ForgeAgentsException,
+    LLMAuthError,
+    LLMContextLengthError,
+    LLMException,
+    LLMResponseError,
+    LLMServiceError,
+    LLMTimeoutError,
+    LLMTransientError,
+)
 from .llm_response import LLMResponse, StreamStats
 
 from .components import AgentComponents, DEFAULT_COMPONENT
@@ -17,6 +26,13 @@ __all__ = [
     "Message",
     "Config",
     "ForgeAgentsException",
+    "LLMException",
+    "LLMTimeoutError",
+    "LLMTransientError",
+    "LLMContextLengthError",
+    "LLMAuthError",
+    "LLMServiceError",
+    "LLMResponseError",
     "LLMResponse",
     "StreamStats"
 ]

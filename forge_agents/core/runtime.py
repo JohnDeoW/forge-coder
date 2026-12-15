@@ -11,6 +11,12 @@ from dataclasses import dataclass, field
 from typing import Any
 from contextlib import aclosing, asynccontextmanager
 from .llm_response import LLMToolResponse
+from .exceptions import (
+    LLMResponseError,
+    LLMTimeoutError,
+    is_retryable_llm_error,
+    retry_error_reason,
+)
 
 
 @dataclass
@@ -23,7 +29,7 @@ class RunResult:
     usage: dict[str, Any] = field(default_factory=dict)
 
 
-class EmptyModelResponse(RuntimeError):
+class EmptyModelResponse(LLMResponseError, RuntimeError):
     """服务商既未返回可见文本，也未返回工具请求。"""
 
 
@@ -154,7 +160,10 @@ async def model_events(llm, messages, schemas, stream, kwargs):
         ) as source:
             async for item in source:
                 if isinstance(item, str):
-                    yield {"kind": "chunk", "text": item}
+                    if item:
+                        yield {"kind": "chunk", "text": item}
+                    else:
+                        yield {"kind": "heartbeat"}
                 else:
                     final = item
         if final is None:
@@ -209,22 +218,67 @@ async def turn_events(agent, messages, packets, *, stream, kwargs):
                 "max_steps": limit,
             }
         response = None
-        remaining = agent.config.llm_async_timeout
-        async with aclosing(
-            model_events(agent.llm, model_messages, active_schemas, stream, kwargs)
-        ) as events:
-            while True:
-                started = asyncio.get_running_loop().time()
-                try:
-                    async with deadline(remaining):
-                        event = await anext(events)
-                except StopAsyncIteration:
-                    break
-                remaining -= asyncio.get_running_loop().time() - started
-                if event["kind"] == "response":
-                    response = event["response"]
-                else:
-                    yield dict(event, step=step + 1)
+        total_timeout = agent.config.llm_async_timeout
+        idle_timeout = getattr(agent.config, "llm_stream_idle_timeout", total_timeout)
+        max_retries = max(0, int(getattr(agent.config, "llm_max_retries", 0)))
+        retry_base_delay = float(getattr(agent.config, "llm_retry_base_delay", 1.0))
+
+        for attempt in range(max_retries + 1):
+            remaining = total_timeout
+            streamed_any = False
+            try:
+                async with aclosing(
+                    model_events(agent.llm, model_messages, active_schemas, stream, kwargs)
+                ) as events:
+                    while True:
+                        if remaining <= 0:
+                            raise LLMTimeoutError(
+                                f"模型单次调用总超时（超过 {total_timeout:g} 秒）"
+                            )
+                        wait_seconds = min(remaining, idle_timeout) if stream else remaining
+                        is_idle_bound = stream and idle_timeout < remaining
+                        started = asyncio.get_running_loop().time()
+                        try:
+                            async with deadline(wait_seconds):
+                                event = await anext(events)
+                        except StopAsyncIteration:
+                            break
+                        except LLMTimeoutError:
+                            raise
+                        except TimeoutError:
+                            if is_idle_bound:
+                                raise LLMTimeoutError(
+                                    f"模型流式响应空闲超时（超过 {idle_timeout:g} 秒无输出）"
+                                ) from None
+                            raise LLMTimeoutError(
+                                f"模型单次调用总超时（超过 {total_timeout:g} 秒）"
+                            ) from None
+                        remaining -= asyncio.get_running_loop().time() - started
+                        if event["kind"] == "response":
+                            response = event["response"]
+                        elif event["kind"] == "heartbeat":
+                            continue
+                        else:
+                            if event["kind"] == "chunk":
+                                streamed_any = True
+                            yield dict(event, step=step + 1)
+                break
+            except Exception as exc:
+                if attempt >= max_retries or not is_retryable_llm_error(exc):
+                    raise
+                delay = min(retry_base_delay * (2 ** attempt), 10.0)
+                yield {
+                    "kind": "model_retry",
+                    "step": step + 1,
+                    "attempt": attempt + 1,
+                    "max_retries": max_retries,
+                    "delay": round(delay, 2),
+                    "reason": retry_error_reason(exc),
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "discarded_partial": streamed_any,
+                }
+                if delay > 0:
+                    await asyncio.sleep(delay)
         result.model_calls += 1
         usage = getattr(response, "usage", None) or {}
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):

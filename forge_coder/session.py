@@ -44,7 +44,7 @@ from .agents.prompts import (
     TASK_SUMMARY_PROMPT, TASK_SUMMARY_REQUEST, build_subagent_prompt, build_system_prompt,
 )
 from .agents.subagents import ROLES, SubAgentTool
-from .config import ALL_MODEL_ROLES, MAIN_ROLE, MODEL_ROLES, Settings, agent_config, create_llm, load_options
+from .config import ALL_MODEL_ROLES, MAIN_ROLE, MODEL_ROLES, UTILITY_TIMEOUT_S, Settings, agent_config, create_llm, load_options
 from .context import (ReferencedFilesProvider, SeenFilesProvider, context_usage, create_context_builder,
                       find_references, read_project_notes, repo_map_provider, strip_attachments)
 from .context.window import LABELS as CONTEXT_LABELS
@@ -498,10 +498,12 @@ class CoderSession:
         return result
 
     def _utility_text(self, system: str, user: str) -> str:
-        """辅助 Agent 的单次调用（独立客户端，不受本轮预算影响），用量计入会话累计。"""
+        """辅助 Agent 的单次调用（独立短超时客户端，不受本轮预算影响，用完即关），用量计入会话累计。"""
         try:
-            response = create_llm(self.settings, self.models["utility"]).invoke(
-                [{"role": "system", "content": system}, {"role": "user", "content": user}], temperature=0.3)
+            with create_llm(self.settings, self.models["utility"], timeout=UTILITY_TIMEOUT_S) as llm:
+                response = llm.invoke(
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}], temperature=0.3
+                )
         except Exception:
             return ""
         tokens = (getattr(response, "usage", None) or {}).get("total_tokens", 0)
@@ -840,6 +842,12 @@ class CoderSession:
         """离开当前会话但不结束任务（面板"新会话"或切换会话）：会话已保存，之后可恢复。"""
         self._save_session()
         self._clear()
+
+    async def aclose(self) -> None:
+        """关闭会话持有的全部模型客户端，释放复用的连接池。"""
+        for client in list(self._clients.values()):
+            await client.aclose()
+        self._clients.clear()
 
     def _end_task(self) -> None:
         if self.task is not None:  # 任务已结束，会话不再可恢复

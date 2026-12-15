@@ -62,6 +62,11 @@ def _print_sub_event(event) -> None:
             print(f"{prefix} 🔧 {name} {DIM}{short(args, 120)}{RESET}")
     elif event.type == StreamEventType.TOOL_CALL_FINISH and data.get("tool_name") not in ("Thought", "Finish"):
         print(f"{prefix} {DIM}  ↳ {short(tool_result_text(data.get('result')), 120)}{RESET}")
+    elif event.type == StreamEventType.MODEL_RETRY:
+        print(
+            f"{prefix} {YELLOW}⚠ 模型调用异常（{data.get('reason') or '瞬时错误'}），"
+            f"{data.get('delay', 0)}s 后第 {data.get('attempt')}/{data.get('max_retries')} 次重试…{RESET}"
+        )
 
 
 def _print_auto_approval(data) -> None:
@@ -146,6 +151,15 @@ async def render(session, events) -> None:
             print(
                 f"{DIM}[{data.get('status')} · 主 Agent {data.get('total_steps')} 步 · "
                 f"{data.get('total_tokens')} tokens]{RESET}"
+            )
+        elif event.type == StreamEventType.MODEL_RETRY:
+            discarded = bool(data.get("discarded_partial"))
+            if discarded:
+                streamed = False
+            note = "（以上未完成输出已作废）" if discarded else ""
+            print(
+                f"{YELLOW}⚠ 模型调用异常（{data.get('reason') or '瞬时错误'}）{note}，"
+                f"{data.get('delay', 0)}s 后第 {data.get('attempt')}/{data.get('max_retries')} 次重试…{RESET}"
             )
         elif event.type == StreamEventType.ERROR:
             print(f"{RED}错误: {data.get('error')}{RESET}")
@@ -278,7 +292,7 @@ def print_approvals(records: list[dict]) -> None:
         print(f"{DIM}完整记录（含发给辅助 Agent 的提示词）：data/approvals/<项目>/<任务ID>.jsonl{RESET}")
 
 
-def handle_command(session, text: str) -> None:
+def handle_command(session, text: str, run_async=asyncio.run) -> None:
     if text == "/help":
         print(HELP)
     elif text == "/mode" or text.startswith("/mode "):
@@ -317,7 +331,7 @@ def handle_command(session, text: str) -> None:
     elif session.task is None:
         print("当前没有进行中的任务，发送一条需求即可开始。")
     elif text == "/review":
-        asyncio.run(run_review(session))
+        run_async(run_review(session))
     elif text.startswith("/compact"):
         arg = text[len("/compact"):].strip()
         print(f"{CYAN}🗜 正在用辅助 Agent 模型压缩对话历史…{RESET}")
@@ -381,27 +395,31 @@ def repl(repo: str, mode: str, resume: str | None = None) -> None:
         meta = session.resume(None if resume == "latest" else resume)
         print(f"{GREEN}已恢复任务 {meta['task_id']}（模式 {session.mode}，已提交 {meta['rounds']} 轮，"
               f"{len(meta.get('requests', []))} 条需求，保存于 {meta['saved_at']}）{RESET}")
-    while True:
+    with asyncio.Runner() as runner:
         try:
-            text = input(f"\n{YELLOW}forge[{session.mode}]> {RESET}").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not text:
-            continue
-        if text in ("/exit", "/quit"):
-            break
-        try:
-            if text.startswith("/plansolve "):
-                asyncio.run(run_turn(session, text[len("/plansolve "):].strip(), paradigm=PLANSOLVE))
-            elif text.startswith("/"):
-                handle_command(session, text)
-            else:
-                asyncio.run(run_turn(session, text))
-        except KeyboardInterrupt:
-            print(f"\n{RED}已中断{RESET}")
-        except Exception as exc:  # 单次失败不退出 REPL
-            print(f"{RED}失败: {exc}{RESET}")
+            while True:
+                try:
+                    text = input(f"\n{YELLOW}forge[{session.mode}]> {RESET}").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    break
+                if not text:
+                    continue
+                if text in ("/exit", "/quit"):
+                    break
+                try:
+                    if text.startswith("/plansolve "):
+                        runner.run(run_turn(session, text[len("/plansolve "):].strip(), paradigm=PLANSOLVE))
+                    elif text.startswith("/"):
+                        handle_command(session, text, run_async=runner.run)
+                    else:
+                        runner.run(run_turn(session, text))
+                except KeyboardInterrupt:
+                    print(f"\n{RED}已中断{RESET}")
+                except Exception as exc:  # 单次失败不退出 REPL
+                    print(f"{RED}失败: {exc}{RESET}")
+        finally:
+            runner.run(session.aclose())
 
 
 def main(argv=None) -> None:

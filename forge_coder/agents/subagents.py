@@ -9,7 +9,7 @@
 不能自行放开工具权限；子 Agent 的步骤可以实时展示。修改代码只由主 Agent 完成。
 """
 
-from contextlib import closing
+from contextlib import aclosing, closing
 from typing import Any, Callable, Dict, List
 
 from forge_agents import ReActAgent
@@ -75,25 +75,7 @@ class SubAgentTool(Tool):
             ToolParameter(name="task", type="string", description="给子 Agent 的具体任务描述与期望的汇报内容"),
         ]
 
-    def run(self, parameters: Dict[str, Any]) -> ToolResponse:
-        role, task = parameters.get("role"), (parameters.get("task") or "").strip()
-        if role not in ROLES or not task:
-            return ToolResponse.error(code=ToolErrorCode.INVALID_PARAM, message="需要有效的 role（explorer / tester / memory）与 task")
-        spec = ROLES[role]
-        agent = self.factory(role, build_subagent_prompt(spec["prompt"], self.repo_name), spec["max_steps"])
-        # 本方法由框架放在工作线程中执行（Tool.arun → to_thread），线程内没有事件循环，
-        # 因此可以用 sync_events 驱动子 Agent 的异步事件流。
-        with subagent_scope(agent, spec["filter"]()):
-            with closing(sync_events(agent.arun_stream(task))) as events:
-                for event in events:
-                    if self.on_event:
-                        self.on_event(event)
-                    if self.should_stop():
-                        break  # 关闭事件流：框架把子 Agent 标记为 cancelled 并补全中断的对话
-            run = agent.last_run  # 退出 subagent_scope 会还原 Agent 状态，须在范围内读取
-        if self.on_finish:
-            self.on_finish(role, run)
-
+    def _format_response(self, role: str, run) -> ToolResponse:
         data = {
             "role": role,
             "status": run.status,
@@ -104,3 +86,46 @@ class SubAgentTool(Tool):
         if run.status == "completed":
             return ToolResponse.success(text=text, data=data)
         return ToolResponse.partial(text=f"{text}\n（子任务未完成：{run.status}）", data=data)
+
+    def run(self, parameters: Dict[str, Any]) -> ToolResponse:
+        role, task = parameters.get("role"), (parameters.get("task") or "").strip()
+        if role not in ROLES or not task:
+            return ToolResponse.error(code=ToolErrorCode.INVALID_PARAM, message="需要有效的 role（explorer / tester / memory）与 task")
+        spec = ROLES[role]
+        agent = self.factory(role, build_subagent_prompt(spec["prompt"], self.repo_name), spec["max_steps"])
+        run = None
+        with subagent_scope(agent, spec["filter"]()):
+            try:
+                with closing(sync_events(agent.arun_stream(task))) as events:
+                    for event in events:
+                        if self.on_event:
+                            self.on_event(event)
+                        if self.should_stop():
+                            break  # 关闭事件流：框架把子 Agent 标记为 cancelled 并补全中断的对话
+            finally:
+                run = agent.last_run  # 退出 subagent_scope 会还原 Agent 状态，须在范围内读取
+                if self.on_finish and run is not None:
+                    self.on_finish(role, run)
+        return self._format_response(role, run)
+
+    async def arun(self, parameters: Dict[str, Any]) -> ToolResponse:
+        """原生异步执行子 Agent：与主 Agent 共用同一事件循环以安全复用异步客户端，并随主任务立即取消。"""
+        role, task = parameters.get("role"), (parameters.get("task") or "").strip()
+        if role not in ROLES or not task:
+            return ToolResponse.error(code=ToolErrorCode.INVALID_PARAM, message="需要有效的 role（explorer / tester / memory）与 task")
+        spec = ROLES[role]
+        agent = self.factory(role, build_subagent_prompt(spec["prompt"], self.repo_name), spec["max_steps"])
+        run = None
+        with subagent_scope(agent, spec["filter"]()):
+            try:
+                async with aclosing(agent.arun_stream(task)) as events:
+                    async for event in events:
+                        if self.on_event:
+                            self.on_event(event)
+                        if self.should_stop():
+                            break
+            finally:
+                run = agent.last_run
+                if self.on_finish and run is not None:
+                    self.on_finish(role, run)
+        return self._format_response(role, run)
