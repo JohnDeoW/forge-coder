@@ -121,14 +121,25 @@ def budgeted_astream(method):
     @wraps(method)
     async def call(self, *args, **kwargs):
         with budget_call(self.budget) as (receipt, budget):
-            self.last_call_stats = None
+            prev_stats = self.last_call_stats
+            has_response_usage = False
+            local_usage = None
             source = method(self, *args, **kwargs)
             try:
                 async for item in source:
                     if budget:
                         budget.check_time()
+                    # 并行协程共享同一 LLM 实例时，直接从产出的响应对象捕获局部 usage，
+                    # 避免共享实例属性 self.last_call_stats 被并发调用清空或覆盖。
+                    if not isinstance(item, str) and hasattr(item, 'usage'):
+                        local_usage = item.usage
+                        has_response_usage = True
                     yield item
-                receipt['usage'] = getattr(self.last_call_stats, 'usage', None)
+                if has_response_usage:
+                    receipt['usage'] = local_usage
+                else:
+                    stats = self.last_call_stats
+                    receipt['usage'] = None if stats is prev_stats else getattr(stats, 'usage', None)
             finally:
                 await source.aclose()
     return call

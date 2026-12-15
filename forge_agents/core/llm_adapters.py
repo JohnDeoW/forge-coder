@@ -308,7 +308,7 @@ class OpenAIAdapter(BaseLLMAdapter):
                 if hasattr(chunk, 'usage') and chunk.usage:
                     usage = _openai_usage(chunk.usage)
 
-            if finish_reason is None:
+            if finish_reason is None and not usage:
                 raise LLMTransientError("OpenAI API流式响应未收到结束标记（连接可能提前断开）")
 
             latency_ms = int((time.time() - start_time) * 1000)
@@ -337,6 +337,7 @@ class OpenAIAdapter(BaseLLMAdapter):
         start_time = time.time()
 
         response = None
+        stats = None
         try:
             response = await client.chat.completions.create(
                 model=self.model,
@@ -373,13 +374,12 @@ class OpenAIAdapter(BaseLLMAdapter):
                 if hasattr(chunk, 'usage') and chunk.usage:
                     usage = _openai_usage(chunk.usage)
 
-            if finish_reason is None:
+            if finish_reason is None and not usage:
                 raise LLMTransientError("OpenAI API异步流式响应未收到结束标记（连接可能提前断开）")
 
             latency_ms = int((time.time() - start_time) * 1000)
 
-            # 返回统计信息（存储到适配器，供外部获取）
-            self.last_stats = StreamStats(
+            stats = StreamStats(
                 model=self.model,
                 usage=usage,
                 latency_ms=latency_ms,
@@ -393,6 +393,8 @@ class OpenAIAdapter(BaseLLMAdapter):
             close = getattr(response, "close", None)
             if close:
                 await close()
+        # 在 await close() 完成后再发布统计，避免并发纯文本流在关闭挂起期间互相覆盖 last_stats
+        self.last_stats = stats
 
 
     def invoke_with_tools(self, messages: List[Dict], tools: List[Dict],
@@ -491,7 +493,7 @@ class OpenAIAdapter(BaseLLMAdapter):
                 if has_activity and not yielded_content:
                     # 推理过程或工具参数仍在持续输出时发出空心跳，避免被流式空闲超时误判为卡死
                     yield ""
-            if reason is None:
+            if reason is None and not usage:
                 raise LLMTransientError("OpenAI API流式工具调用未收到结束标记（连接可能提前断开）")
         except Exception as e:
             _raise_wrapped_llm_error(e, "OpenAI API流式工具调用失败")

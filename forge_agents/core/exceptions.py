@@ -1,6 +1,7 @@
 """异常体系与模型异常统一归类。"""
 
 import asyncio
+import json
 
 
 class ForgeAgentsException(Exception):
@@ -105,6 +106,10 @@ _LLM_SDK_MODULE_PREFIXES = (
     "ssl",
 )
 
+_NON_RETRYABLE_NAME_HINTS = (
+    "LocalProtocol",
+)
+
 _TRANSIENT_NAME_HINTS = (
     "RateLimit",
     "APIConnection",
@@ -114,7 +119,6 @@ _TRANSIENT_NAME_HINTS = (
     "WriteError",
     "ConnectError",
     "NetworkError",
-    "ProtocolError",
     "StreamError",
     "ChunkedEncoding",
     "IncompleteRead",
@@ -181,7 +185,12 @@ def wrap_llm_error(exc: Exception, prefix: str = "LLM调用失败") -> Exception
     """将底层 SDK / 网络异常归类为统一的 LLMException 子类；本地编程异常保持原样透传。"""
     from .budget import BudgetExceeded
 
-    if isinstance(exc, (LLMException, BudgetExceeded, *_PROGRAM_BUG_TYPES)):
+    if isinstance(exc, (LLMException, BudgetExceeded)):
+        return exc
+    # json.JSONDecodeError 是 ValueError 子类，须先于本地编程异常判断：代理返回损坏 JSON 或 HTML 错误页属模型响应异常
+    if isinstance(exc, json.JSONDecodeError):
+        return LLMResponseError(f"{prefix}: {exc}")
+    if isinstance(exc, _PROGRAM_BUG_TYPES):
         return exc
 
     name = type(exc).__name__
@@ -192,6 +201,13 @@ def wrap_llm_error(exc: Exception, prefix: str = "LLM调用失败") -> Exception
         return LLMTimeoutError(msg)
     if status_code in (401, 403) or "Authentication" in name or "PermissionDenied" in name:
         return LLMAuthError(msg)
+    # 底层包含 LocalProtocolError（例如 OpenAI SDK 把 httpx.LocalProtocolError 包装成 APIConnectionError）
+    # 属于本地协议/请求构造错误，不可重试，归为非瞬时服务错误
+    if any(
+        any(hint in type(item).__name__ for hint in _NON_RETRYABLE_NAME_HINTS)
+        for item in exception_chain(exc)
+    ):
+        return LLMServiceError(msg, status_code=status_code)
     if (
         status_code in (408, 429)
         or (status_code is not None and status_code >= 500)
@@ -228,7 +244,7 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
                 LLMServiceError,
                 LLMResponseError,
             ),
-        ):
+        ) or any(hint in type(item).__name__ for hint in _NON_RETRYABLE_NAME_HINTS):
             return False
 
     for item in chain:
